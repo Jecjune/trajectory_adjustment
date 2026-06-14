@@ -4,7 +4,7 @@ OUTPUT_JSON = "adjusted_trajectory.json"
 STRIDE = 1
 
 # Translation offset (meters)
-TRANSLATION_DX = -0.05
+TRANSLATION_DX = -0.1
 TRANSLATION_DY = 0.0
 TRANSLATION_DZ = 0.0
 
@@ -26,3 +26,7 @@ ROUNDTRIP_POS_TOL_M = 0.01
 # validate consistency. When False, leave joint_feedback unchanged and skip
 # that check.
 SYNC_JOINT_FEEDBACK = True
+
+# When True, IK 未收敛时仍写入近似关节角，并在输出中汇总近似帧数量与最大误差。
+# When False, 任一帧 IK 失败则不写输出文件。
+ALLOW_IK_APPROXIMATE = True

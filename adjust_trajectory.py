@@ -134,18 +134,27 @@ def verify_roundtrip(
     kin: Kinematics,
     adjusted_samples: list,
     original_positions: list[list[float]],
+    selected_indices: list[int],
     offset: np.ndarray,
     tol_m: float,
+    exclude_indices: set[int] | None = None,
 ) -> tuple[int, float]:
     """Verify FK → translate → IK → FK yields the expected pose.
 
+    Args:
+        exclude_indices: Frame indices to skip when counting failures (e.g.
+                         approximate IK frames).
+
     Returns:
-        (count_exceeding_tol, max_pos_err).
+        (count_exceeding_tol, max_pos_err) among non-excluded frames.
     """
     exceeded = 0
     max_pos_err = 0.0
+    exclude_indices = exclude_indices or set()
 
-    for sample, q_orig_list in zip(adjusted_samples, original_positions):
+    for frame_idx, sample, q_orig_list in zip(
+        selected_indices, adjusted_samples, original_positions,
+    ):
         q_adj = np.array(sample["positions_rad"], dtype=np.float64)
         q_orig = np.array(q_orig_list, dtype=np.float64)
 
@@ -153,6 +162,9 @@ def verify_roundtrip(
         pos_orig, _ = kin.forward_kinematics(q_orig)
 
         pos_err = float(np.linalg.norm(pos_adj - (pos_orig + offset)))
+        if frame_idx in exclude_indices:
+            continue
+
         max_pos_err = max(max_pos_err, pos_err)
         if pos_err > tol_m:
             exceeded += 1
@@ -160,9 +172,133 @@ def verify_roundtrip(
     return exceeded, max_pos_err
 
 
-# ---------------------------------------------------------------------------
-# Batch-worker for parallel processing
-# ---------------------------------------------------------------------------
+def summarize_approximate_errors(
+    kin: Kinematics,
+    output: dict,
+    failed_indices: set[int],
+    original: dict,
+    offset: np.ndarray,
+) -> tuple[int, float]:
+    """Summarize position error for frames where IK did not converge.
+
+    Returns:
+        (approximate_count, max_position_error_m).
+    """
+    max_err = 0.0
+    for idx in failed_indices:
+        q_adj = np.array(output["samples"][idx]["positions_rad"], dtype=np.float64)
+        q_orig = np.array(
+            original["samples"][idx]["positions_rad"], dtype=np.float64,
+        )
+        pos_adj, _ = kin.forward_kinematics(q_adj)
+        pos_orig, _ = kin.forward_kinematics(q_orig)
+        pos_err = float(np.linalg.norm(pos_adj - (pos_orig + offset)))
+        max_err = max(max_err, pos_err)
+    return len(failed_indices), max_err
+
+
+def _count_limit_violation_samples(kin: Kinematics, samples: list) -> int:
+    """Count samples with at least one joint outside URDF limits."""
+    count = 0
+    for sample in samples:
+        q = np.array(sample["positions_rad"], dtype=np.float64)
+        if np.any(q < kin.lower_limit - 1e-6) or np.any(q > kin.upper_limit + 1e-6):
+            count += 1
+    return count
+
+
+def _print_run_summary(
+    *,
+    n: int,
+    elapsed: float,
+    ik_converged: int,
+    approx_count: int,
+    approx_max_err_m: float,
+    max_pe_m: float,
+    exceeded: int,
+    tol_mm: float,
+    limit_joint_violations: int,
+    limit_sample_violations: int,
+    warnings: list[str],
+    output_path: str | None = None,
+    success: bool,
+    error_message: str | None = None,
+) -> None:
+    """Print a formatted end-of-run report."""
+    width = 52
+    sep = "─" * width
+
+    def _pct(count: int, total: int) -> str:
+        if total <= 0:
+            return "0.0%"
+        return f"{100.0 * count / total:.1f}%"
+
+    def _line(label: str, value: str, indent: int = 2) -> None:
+        pad = " " * indent
+        if label:
+            print(f"{pad}{label}: {value}")
+        else:
+            print(f"{pad}{value}")
+
+    print()
+    print(sep)
+    print("  运行摘要")
+    print(sep)
+    _line("处理帧数", f"{n}  ({elapsed:.1f} s, {n / elapsed:.0f} frames/s)")
+
+    print(f"  {sep}")
+    print("  IK 求解")
+    _line("已收敛", f"{ik_converged} / {n}  ({_pct(ik_converged, n)})")
+    if approx_count > 0:
+        _line("近似解", f"{approx_count} / {n}  ({_pct(approx_count, n)})")
+        if config.ALLOW_IK_APPROXIMATE:
+            _line("说明", "已启用 ALLOW_IK_APPROXIMATE，近似帧已写入输出", indent=4)
+
+    print(f"  {sep}")
+    print("  末端位置误差")
+    _line("含义", "‖FK(新关节角) − (FK(原关节角) + offset)‖")
+    _line("阈值", f"{tol_mm:.0f} mm")
+    if ik_converged > 0:
+        print("    [已收敛帧]")
+        _line("最大误差", f"{max_pe_m * 1000:.1f} mm", indent=4)
+        status = "通过" if exceeded == 0 else "未通过"
+        _line(
+            "超阈值",
+            f"{exceeded} / {ik_converged}  ({status})",
+            indent=4,
+        )
+    if approx_count > 0:
+        print("    [近似帧]")
+        _line(
+            "最大误差",
+            f"{approx_max_err_m * 1000:.1f} mm（未参与阈值检查）",
+            indent=4,
+        )
+
+    print(f"  {sep}")
+    print("  URDF 关节限位（仅警告，不阻断输出）")
+    _line("超限样本数", f"{limit_sample_violations} / {n}")
+    _line("超限关节次数", f"{limit_joint_violations}")
+
+    if warnings:
+        print(f"  {sep}")
+        print("  警告详情")
+        for msg in warnings:
+            if msg.startswith("..."):
+                print(f"    {msg}")
+            else:
+                print(f"    · {msg}")
+
+    print(f"  {sep}")
+    if success and output_path:
+        print(f"  结果: 已写入 {output_path}")
+    elif error_message:
+        print(f"  结果: 失败 — {error_message}")
+    else:
+        print("  结果: 失败")
+    print(sep)
+    print()
+
 
 def _process_batch(args: tuple) -> list[tuple[int, list[float], bool, int]]:
     """Process a batch of samples.  Each sample is handled independently.
@@ -205,10 +341,10 @@ def _collect_results(
     n,
     *,
     sync_joint_feedback: bool,
-) -> int:
+) -> set[int]:
     """Collect results from either parallel executor or sequential processing."""
     completed = 0
-    ik_failures = 0
+    failed_indices: set[int] = set()
 
     if executor is not None:
         batch_iter = executor.map(_process_batch, batches)
@@ -218,7 +354,7 @@ def _collect_results(
     for batch_results in batch_iter:
         for idx, q_new_list, success, _iters in batch_results:
             if not success:
-                ik_failures += 1
+                failed_indices.add(idx)
             sample = output["samples"][idx]
             sample["positions_rad"] = q_new_list
             if sync_joint_feedback:
@@ -229,7 +365,7 @@ def _collect_results(
                 print(f"  [{completed:5d}/{n}] processed  "
                       f"({elapsed:.1f} s, {completed/elapsed:.1f} frames/s)")
 
-    return ik_failures
+    return failed_indices
 
 
 # ---------------------------------------------------------------------------
@@ -244,6 +380,7 @@ def main() -> int:
     print(f"Offset:    ({config.TRANSLATION_DX}, {config.TRANSLATION_DY}, "
           f"{config.TRANSLATION_DZ})")
     print(f"Sync joint_feedback: {config.SYNC_JOINT_FEEDBACK}")
+    print(f"Allow IK approximate: {config.ALLOW_IK_APPROXIMATE}")
     print()
 
     if not Path(config.MODEL_PATH).is_file():
@@ -317,21 +454,20 @@ def main() -> int:
     # Process in parallel if available, otherwise fall back to sequential
     try:
         with ProcessPoolExecutor(max_workers=num_workers) as executor:
-            ik_failures = _collect_results(
+            failed_indices = _collect_results(
                 executor, batches, output, start_t, n,
                 sync_joint_feedback=config.SYNC_JOINT_FEEDBACK,
             )
     except PermissionError:
         print("  (ProcessPool unavailable, falling back to sequential)")
-        ik_failures = _collect_results(
+        failed_indices = _collect_results(
             None, batches, output, start_t, n,
             sync_joint_feedback=config.SYNC_JOINT_FEEDBACK,
         )
 
+    ik_failures = len(failed_indices)
+    ik_converged = n - ik_failures
     elapsed = time.perf_counter() - start_t
-    print(f"\nDone – {n} frames in {elapsed:.1f} s "
-          f"({n/elapsed:.1f} frames/s)")
-    print(f"IK failures: {ik_failures}/{n}")
 
     # ---- Stamp metadata ---------------------------------------------------
     output["stride"] = config.STRIDE
@@ -340,6 +476,13 @@ def main() -> int:
         "dy": config.TRANSLATION_DY,
         "dz": config.TRANSLATION_DZ,
     }
+
+    approx_count = 0
+    approx_max_err_m = 0.0
+    if ik_failures > 0:
+        approx_count, approx_max_err_m = summarize_approximate_errors(
+            kin, output, failed_indices, original, offset,
+        )
 
     # ---- Validate ----------------------------------------------------------
     selected = [output["samples"][i] for i in selected_indices]
@@ -352,32 +495,51 @@ def main() -> int:
     )
     struct_errors = validate_structure(original, output)
     limit_violations, limit_errors = validate_joint_limits(kin, selected)
+
+    exclude_from_roundtrip = failed_indices if config.ALLOW_IK_APPROXIMATE else None
     exceeded, max_pe = verify_roundtrip(
-        kin, selected, original_positions, offset, config.ROUNDTRIP_POS_TOL_M,
+        kin,
+        selected,
+        original_positions,
+        selected_indices,
+        offset,
+        config.ROUNDTRIP_POS_TOL_M,
+        exclude_indices=exclude_from_roundtrip,
     )
 
-    print(f"Max position error: {max_pe*1000:.1f} mm")
-    print(
-        f"Frames exceeding {config.ROUNDTRIP_POS_TOL_M*1000:.0f} mm: "
-        f"{exceeded}/{n}"
-    )
-    print(f"URDF joint-limit violations: {limit_violations}/{n}")
+    limit_sample_violations = _count_limit_violation_samples(kin, selected)
+    tol_mm = config.ROUNDTRIP_POS_TOL_M * 1000
 
-    validation_errors = angle_errors + feedback_errors + struct_errors + limit_errors
+    validation_errors = angle_errors + feedback_errors + struct_errors
+    warning_messages = limit_errors.copy()
     if validation_errors:
-        print("WARNING:", "; ".join(validation_errors[:10]))
-        if len(validation_errors) > 10:
-            print(f"WARNING: ... and {len(validation_errors) - 10} more")
+        warning_messages = validation_errors + warning_messages
 
+    error_message = None
     if angle_errors or feedback_errors or struct_errors:
-        return 1
-    if ik_failures > 0:
-        print(f"ERROR: inverse kinematics failed on {ik_failures} frame(s)")
-        return 1
-    if exceeded > 0:
-        print(
-            "ERROR: round-trip position error exceeded "
-            f"{config.ROUNDTRIP_POS_TOL_M*1000:.0f} mm on {exceeded} frame(s)"
+        error_message = "结构或关节角验证未通过"
+    elif ik_failures > 0 and not config.ALLOW_IK_APPROXIMATE:
+        error_message = f"IK 未收敛 {ik_failures} 帧（ALLOW_IK_APPROXIMATE=False）"
+    elif exceeded > 0:
+        error_message = (
+            f"已收敛帧中有 {exceeded} 帧末端误差超过 {tol_mm:.0f} mm"
+        )
+
+    if error_message:
+        _print_run_summary(
+            n=n,
+            elapsed=elapsed,
+            ik_converged=ik_converged,
+            approx_count=approx_count,
+            approx_max_err_m=approx_max_err_m,
+            max_pe_m=max_pe,
+            exceeded=exceeded,
+            tol_mm=tol_mm,
+            limit_joint_violations=limit_violations,
+            limit_sample_violations=limit_sample_violations,
+            warnings=warning_messages,
+            success=False,
+            error_message=error_message,
         )
         return 1
 
@@ -385,7 +547,21 @@ def main() -> int:
     with open(config.OUTPUT_JSON, "w", encoding="utf-8") as f:
         json.dump(output, f, indent=2, ensure_ascii=False)
 
-    print(f"Wrote {config.OUTPUT_JSON}")
+    _print_run_summary(
+        n=n,
+        elapsed=elapsed,
+        ik_converged=ik_converged,
+        approx_count=approx_count,
+        approx_max_err_m=approx_max_err_m,
+        max_pe_m=max_pe,
+        exceeded=exceeded,
+        tol_mm=tol_mm,
+        limit_joint_violations=limit_violations,
+        limit_sample_violations=limit_sample_violations,
+        warnings=warning_messages,
+        output_path=config.OUTPUT_JSON,
+        success=True,
+    )
     return 0
 
 

@@ -2,3 +2,4 @@
 __pycache__/
 rawdata/
 .DS_Store
+adjusted_trajectory.json

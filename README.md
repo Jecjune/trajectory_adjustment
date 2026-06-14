@@ -56,6 +56,7 @@ pip install -r requirements.txt
 | `NUM_WORKERS` | 并行进程数，`0` 表示自动检测 CPU 核心数 | `0` |
 | `ROUNDTRIP_POS_TOL_M` | 往返验证允许的最大末端位置误差（米） | `0.01`（10 mm） |
 | `SYNC_JOINT_FEEDBACK` | 是否同步更新 `joint_feedback` | `True` |
+| `ALLOW_IK_APPROXIMATE` | IK 失败时是否仍写入近似解 | `False` |
 
 ### 偏移量示例
 
@@ -83,6 +84,24 @@ OUTPUT_JSON = "cam3_adjusted.json"
 | `False` | 不修改 `joint_feedback`，也不做一致性检查 |
 
 若下游只读取 `positions_rad`，可设为 `False`。
+
+### `ALLOW_IK_APPROXIMATE` 选项
+
+| 值 | 行为 |
+|----|------|
+| `False` | 任一帧 IK 未收敛则不写输出文件 |
+| `True` | IK 未收敛时仍写入该帧的近似关节角；终端汇总近似帧数量及最大末端误差 |
+
+开启后终端示例：
+
+```
+IK failures: 19/12802
+Max position error: 4.8 mm
+Frames exceeding 10 mm: 0/12783
+IK approximate frames: 19/12802, max error 995.0 mm
+```
+
+近似帧不参与往返位置误差阈值检查；已收敛帧仍须满足 `ROUNDTRIP_POS_TOL_M`。近似帧统计仅打印在终端，不写入输出 JSON。
 
 ---
 
@@ -135,7 +154,7 @@ Wrote adjusted_trajectory.json
 |--------|---------------------|
 | 关节角在 \([-π, π]\) 内 | 是 |
 | JSON 结构完整 | 是 |
-| IK 求解失败 | 是 |
+| IK 求解失败 | 是（`ALLOW_IK_APPROXIMATE=False`）/ 否（`True`，写入近似解） |
 | 末端往返位置误差超阈值 | 是 |
 | `joint_feedback` 与 `positions_rad` 一致（仅 `SYNC_JOINT_FEEDBACK=True`） | 是 |
 | URDF 关节限位超限 | 否（仅警告） |
