@@ -1,0 +1,4 @@
+# Python >= 3.10 recommended (tested on 3.10)
+
+numpy>=2.0,<3
+hex_dynamic
