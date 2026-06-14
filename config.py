@@ -30,3 +30,8 @@ SYNC_JOINT_FEEDBACK = True
 # When True, IK 未收敛时仍写入近似关节角，并在输出中汇总近似帧数量与最大误差。
 # When False, 任一帧 IK 失败则不写输出文件。
 ALLOW_IK_APPROXIMATE = True
+
+# When True, full-offset IK failure triggers a search for the largest reachable
+# fraction of the offset (shortest-distance target along the offset ray).
+IK_DEGRADE_ON_FAILURE = True
+IK_DEGRADE_STEPS = 12

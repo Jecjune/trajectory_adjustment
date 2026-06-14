@@ -56,7 +56,9 @@ pip install -r requirements.txt
 | `NUM_WORKERS` | 并行进程数，`0` 表示自动检测 CPU 核心数 | `0` |
 | `ROUNDTRIP_POS_TOL_M` | 往返验证允许的最大末端位置误差（米） | `0.01`（10 mm） |
 | `SYNC_JOINT_FEEDBACK` | 是否同步更新 `joint_feedback` | `True` |
-| `ALLOW_IK_APPROXIMATE` | IK 失败时是否仍写入近似解 | `False` |
+| `ALLOW_IK_APPROXIMATE` | IK 仍无法收敛时是否写入结果 | `False` |
+| `IK_DEGRADE_ON_FAILURE` | 全量 offset 不可达时，沿偏移方向搜索最大可达比例 | `True` |
+| `IK_DEGRADE_STEPS` | 退化搜索二分步数 | `12` |
 
 ### 偏移量示例
 
@@ -85,23 +87,26 @@ OUTPUT_JSON = "cam3_adjusted.json"
 
 若下游只读取 `positions_rad`，可设为 `False`。
 
+### `IK_DEGRADE_ON_FAILURE` 退化求解
+
+当完整 offset 目标不可达时（类似 hex_dynamic 几何解的工作空间夹紧），沿
+`原始末端 → 原始末端 + offset` 方向二分搜索**最大可达偏移比例**，用该点重新做 IK，
+避免数值 IK 直接输出离谱的近似解。
+
+| 帧类型 | 含义 |
+|--------|------|
+| 已收敛 | 完整 offset 成功 |
+| 退化求解 | 使用了 <100% 的 offset，但 IK 在可达目标上收敛 |
+| 近似帧 | 退化后仍无法收敛（需 `ALLOW_IK_APPROXIMATE=True` 才写入） |
+
 ### `ALLOW_IK_APPROXIMATE` 选项
 
 | 值 | 行为 |
 |----|------|
-| `False` | 任一帧 IK 未收敛则不写输出文件 |
-| `True` | IK 未收敛时仍写入该帧的近似关节角；终端汇总近似帧数量及最大末端误差 |
+| `False` | 退化后仍无法收敛的帧会导致不写输出文件 |
+| `True` | 仍写入无法收敛的近似关节角，终端单独汇总 |
 
-开启后终端示例：
-
-```
-IK failures: 19/12802
-Max position error: 4.8 mm
-Frames exceeding 10 mm: 0/12783
-IK approximate frames: 19/12802, max error 995.0 mm
-```
-
-近似帧不参与往返位置误差阈值检查；已收敛帧仍须满足 `ROUNDTRIP_POS_TOL_M`。近似帧统计仅打印在终端，不写入输出 JSON。
+退化帧与近似帧不参与完整 offset 的往返阈值检查；已收敛帧仍须满足 `ROUNDTRIP_POS_TOL_M`。
 
 ---
 

@@ -22,7 +22,7 @@ import numpy as np
 
 import config
 from kinematics import Kinematics
-from math_utils import angle_norm, part2trans
+from math_utils import angle_norm
 
 
 # ---------------------------------------------------------------------------
@@ -212,6 +212,9 @@ def _print_run_summary(
     n: int,
     elapsed: float,
     ik_converged: int,
+    degraded_count: int,
+    degraded_max_err_m: float,
+    min_offset_scale: float,
     approx_count: int,
     approx_max_err_m: float,
     max_pe_m: float,
@@ -249,6 +252,21 @@ def _print_run_summary(
     print(f"  {sep}")
     print("  IK 求解")
     _line("已收敛", f"{ik_converged} / {n}  ({_pct(ik_converged, n)})")
+    if degraded_count > 0:
+        _line(
+            "退化求解",
+            f"{degraded_count} / {n}  ({_pct(degraded_count, n)})",
+        )
+        _line(
+            "说明",
+            "全量 offset 不可达，已沿偏移方向取最大可达比例",
+            indent=4,
+        )
+        _line(
+            "最小偏移比例",
+            f"{min_offset_scale * 100:.1f}%",
+            indent=4,
+        )
     if approx_count > 0:
         _line("近似解", f"{approx_count} / {n}  ({_pct(approx_count, n)})")
         if config.ALLOW_IK_APPROXIMATE:
@@ -267,8 +285,15 @@ def _print_run_summary(
             f"{exceeded} / {ik_converged}  ({status})",
             indent=4,
         )
+    if degraded_count > 0:
+        print("    [退化帧]（相对完整 offset 目标）")
+        _line(
+            "最大剩余误差",
+            f"{degraded_max_err_m * 1000:.1f} mm",
+            indent=4,
+        )
     if approx_count > 0:
-        print("    [近似帧]")
+        print("    [近似帧]（IK 未收敛）")
         _line(
             "最大误差",
             f"{approx_max_err_m * 1000:.1f} mm（未参与阈值检查）",
@@ -300,16 +325,48 @@ def _print_run_summary(
     print()
 
 
-def _process_batch(args: tuple) -> list[tuple[int, list[float], bool, int]]:
+def summarize_degraded_errors(
+    kin: Kinematics,
+    output: dict,
+    degraded_indices: set[int],
+    original: dict,
+    offset: np.ndarray,
+    offset_scales: dict[int, float],
+) -> tuple[int, float, float]:
+    """Summarize frames that used a reduced offset scale.
+
+    Returns:
+        (count, max_intended_pos_err_m, min_offset_scale).
+    """
+    max_err = 0.0
+    min_scale = 1.0
+    for idx in degraded_indices:
+        q_adj = np.array(output["samples"][idx]["positions_rad"], dtype=np.float64)
+        q_orig = np.array(
+            original["samples"][idx]["positions_rad"], dtype=np.float64,
+        )
+        pos_adj, _ = kin.forward_kinematics(q_adj)
+        pos_orig, _ = kin.forward_kinematics(q_orig)
+        pos_err = float(np.linalg.norm(pos_adj - (pos_orig + offset)))
+        max_err = max(max_err, pos_err)
+        min_scale = min(min_scale, offset_scales.get(idx, 1.0))
+    if not degraded_indices:
+        min_scale = 1.0
+    return len(degraded_indices), max_err, min_scale
+
+
+def _process_batch(args: tuple) -> list[tuple[int, list[float], bool, bool, float, int]]:
     """Process a batch of samples.  Each sample is handled independently.
 
     Args:
-        args: (model_path, batch_indices, batch_samples, ik_kwargs, offset_array)
+        args: (model_path, batch_indices, batch_samples, ik_kwargs, offset_array,
+               degrade, degrade_steps)
 
     Returns:
-        List of (frame_idx, q_new, success, iters).
+        List of (frame_idx, q_new, full_success, ik_ok, offset_scale, iters).
     """
-    model_path, batch_indices, batch_samples, ik_kwargs, offset_arr = args
+    (model_path, batch_indices, batch_samples, ik_kwargs, offset_arr,
+     degrade, degrade_steps) = args
     offset = np.array(offset_arr, dtype=np.float64)
 
     kin = Kinematics(model_path)
@@ -317,18 +374,21 @@ def _process_batch(args: tuple) -> list[tuple[int, list[float], bool, int]]:
 
     for idx, sample in zip(batch_indices, batch_samples):
         q_orig = np.array(sample["positions_rad"], dtype=np.float64)
-
-        # Forward kinematics
         pos, quat = kin.forward_kinematics(q_orig)
-        target_pose = part2trans(pos + offset, quat)
 
-        # IK – use original q as start for independence
-        q_new, success, iters = kin.inverse_kinematics(
-            target_pose, q_orig, **ik_kwargs,
+        q_new, full_success, offset_scale, iters, ik_ok = (
+            kin.inverse_kinematics_translated(
+                pos, quat, offset, q_orig,
+                degrade=degrade,
+                degrade_steps=degrade_steps,
+                **ik_kwargs,
+            )
         )
 
         q_normalized = angle_norm(q_new)
-        results.append((idx, q_normalized.tolist(), success, iters))
+        results.append((
+            idx, q_normalized.tolist(), full_success, ik_ok, offset_scale, iters,
+        ))
 
     return results
 
@@ -341,10 +401,12 @@ def _collect_results(
     n,
     *,
     sync_joint_feedback: bool,
-) -> set[int]:
+) -> tuple[set[int], set[int], dict[int, float]]:
     """Collect results from either parallel executor or sequential processing."""
     completed = 0
     failed_indices: set[int] = set()
+    degraded_indices: set[int] = set()
+    offset_scales: dict[int, float] = {}
 
     if executor is not None:
         batch_iter = executor.map(_process_batch, batches)
@@ -352,20 +414,23 @@ def _collect_results(
         batch_iter = (_process_batch(b) for b in batches)
 
     for batch_results in batch_iter:
-        for idx, q_new_list, success, _iters in batch_results:
-            if not success:
-                failed_indices.add(idx)
+        for idx, q_new_list, full_success, ik_ok, offset_scale, _iters in batch_results:
             sample = output["samples"][idx]
             sample["positions_rad"] = q_new_list
+            offset_scales[idx] = offset_scale
             if sync_joint_feedback:
                 _sync_joint_feedback(sample, q_new_list)
+            if not ik_ok:
+                failed_indices.add(idx)
+            elif not full_success:
+                degraded_indices.add(idx)
             completed += 1
             if completed % 2000 == 0 or completed == n:
                 elapsed = time.perf_counter() - start_t
                 print(f"  [{completed:5d}/{n}] processed  "
                       f"({elapsed:.1f} s, {completed/elapsed:.1f} frames/s)")
 
-    return failed_indices
+    return failed_indices, degraded_indices, offset_scales
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +446,7 @@ def main() -> int:
           f"{config.TRANSLATION_DZ})")
     print(f"Sync joint_feedback: {config.SYNC_JOINT_FEEDBACK}")
     print(f"Allow IK approximate: {config.ALLOW_IK_APPROXIMATE}")
+    print(f"IK degrade on failure: {config.IK_DEGRADE_ON_FAILURE}")
     print()
 
     if not Path(config.MODEL_PATH).is_file():
@@ -446,7 +512,8 @@ def main() -> int:
         batch_samples = [output["samples"][i] for i in batch_indices]
         batches.append(
             (config.MODEL_PATH, batch_indices, batch_samples,
-             ik_kwargs, offset.tolist())
+             ik_kwargs, offset.tolist(),
+             config.IK_DEGRADE_ON_FAILURE, config.IK_DEGRADE_STEPS)
         )
 
     print(f"  batches: {len(batches)}  (max {batch_size} frames each)")
@@ -454,19 +521,20 @@ def main() -> int:
     # Process in parallel if available, otherwise fall back to sequential
     try:
         with ProcessPoolExecutor(max_workers=num_workers) as executor:
-            failed_indices = _collect_results(
+            failed_indices, degraded_indices, offset_scales = _collect_results(
                 executor, batches, output, start_t, n,
                 sync_joint_feedback=config.SYNC_JOINT_FEEDBACK,
             )
     except PermissionError:
         print("  (ProcessPool unavailable, falling back to sequential)")
-        failed_indices = _collect_results(
+        failed_indices, degraded_indices, offset_scales = _collect_results(
             None, batches, output, start_t, n,
             sync_joint_feedback=config.SYNC_JOINT_FEEDBACK,
         )
 
     ik_failures = len(failed_indices)
-    ik_converged = n - ik_failures
+    degraded_count = len(degraded_indices)
+    ik_converged = n - ik_failures - degraded_count
     elapsed = time.perf_counter() - start_t
 
     # ---- Stamp metadata ---------------------------------------------------
@@ -479,6 +547,14 @@ def main() -> int:
 
     approx_count = 0
     approx_max_err_m = 0.0
+    degraded_max_err_m = 0.0
+    min_offset_scale = 1.0
+    if degraded_count > 0:
+        degraded_count, degraded_max_err_m, min_offset_scale = (
+            summarize_degraded_errors(
+                kin, output, degraded_indices, original, offset, offset_scales,
+            )
+        )
     if ik_failures > 0:
         approx_count, approx_max_err_m = summarize_approximate_errors(
             kin, output, failed_indices, original, offset,
@@ -496,7 +572,9 @@ def main() -> int:
     struct_errors = validate_structure(original, output)
     limit_violations, limit_errors = validate_joint_limits(kin, selected)
 
-    exclude_from_roundtrip = failed_indices if config.ALLOW_IK_APPROXIMATE else None
+    exclude_from_roundtrip = failed_indices | degraded_indices
+    if not config.ALLOW_IK_APPROXIMATE:
+        exclude_from_roundtrip = failed_indices
     exceeded, max_pe = verify_roundtrip(
         kin,
         selected,
@@ -530,6 +608,9 @@ def main() -> int:
             n=n,
             elapsed=elapsed,
             ik_converged=ik_converged,
+            degraded_count=degraded_count,
+            degraded_max_err_m=degraded_max_err_m,
+            min_offset_scale=min_offset_scale,
             approx_count=approx_count,
             approx_max_err_m=approx_max_err_m,
             max_pe_m=max_pe,
@@ -551,6 +632,9 @@ def main() -> int:
         n=n,
         elapsed=elapsed,
         ik_converged=ik_converged,
+        degraded_count=degraded_count,
+        degraded_max_err_m=degraded_max_err_m,
+        min_offset_scale=min_offset_scale,
         approx_count=approx_count,
         approx_max_err_m=approx_max_err_m,
         max_pe_m=max_pe,

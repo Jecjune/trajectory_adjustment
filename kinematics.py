@@ -7,7 +7,7 @@ origin of ``joint_6`` (frame ID 12, which is ``data.oMi[6]``).
 import numpy as np
 import hex_dynamic as hd
 
-from math_utils import angle_norm, rot2quat, trans2se3
+from math_utils import angle_norm, part2trans, rot2quat, trans2se3
 
 
 class Kinematics:
@@ -80,6 +80,66 @@ class Kinematics:
         if success_fb:
             return q_fb, True, iters + iters_fb
         return q_fb, False, iters + iters_fb
+
+    def inverse_kinematics_translated(
+        self,
+        pos_orig: np.ndarray,
+        quat: np.ndarray,
+        offset: np.ndarray,
+        start_q: np.ndarray,
+        *,
+        degrade: bool = True,
+        degrade_steps: int = 12,
+        **ik_kwargs,
+    ) -> tuple[np.ndarray, bool, float, int, bool]:
+        """Solve IK for a translated end-effector pose with optional degradation.
+
+        When the full offset target is unreachable, search along the segment
+        from ``pos_orig`` to ``pos_orig + offset`` for the farthest point that
+        IK can still converge on (similar to workspace clamping in the Rust
+        analytic solver).
+
+        Returns:
+            (q, full_success, offset_scale, iterations, ik_ok)
+            - full_success: True if the full offset was achieved.
+            - offset_scale: fraction of offset applied in [0, 1].
+            - ik_ok: True if IK converged at the chosen offset scale.
+        """
+        offset = np.asarray(offset, dtype=np.float64)
+        pos_orig = np.asarray(pos_orig, dtype=np.float64)
+
+        def _solve_at_scale(scale: float) -> tuple[np.ndarray, bool, int]:
+            target = part2trans(pos_orig + scale * offset, quat)
+            return self.inverse_kinematics(target, start_q, **ik_kwargs)
+
+        q, ok, iters = _solve_at_scale(1.0)
+        if ok:
+            return q, True, 1.0, iters, True
+
+        if not degrade or np.linalg.norm(offset) < 1e-12:
+            return q, False, 1.0, iters, False
+
+        # Binary search: scale=0 is the original pose (always reachable).
+        lo, hi = 0.0, 1.0
+        best_q, best_iters = start_q.astype(np.float64).copy(), 0
+        for _ in range(degrade_steps):
+            mid = 0.5 * (lo + hi)
+            q_mid, ok_mid, it_mid = _solve_at_scale(mid)
+            if ok_mid:
+                lo = mid
+                best_q, best_iters = q_mid, it_mid
+            else:
+                hi = mid
+
+        q_final, ok_final, it_final = _solve_at_scale(lo)
+        if ok_final:
+            best_q, best_iters = q_final, it_final
+        elif lo > 0.0:
+            q_final, ok_final, it_final = _solve_at_scale(0.0)
+            best_q, best_iters, lo = q_final, it_final, 0.0
+
+        full_success = ok_final and lo >= 1.0 - 1e-6
+        return best_q, full_success, lo, best_iters, ok_final
 
     def _body_frame_error(self, q: np.ndarray, target_pose: np.ndarray) -> np.ndarray:
         hd.forwardKinematics(self.model, self.data, q)
