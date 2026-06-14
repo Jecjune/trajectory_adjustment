@@ -1,26 +1,44 @@
 """Forward and inverse kinematics for the Archer Y6 arm.
 
-Wraps the hex_dynamic compiled library.  The end-effector is defined as the
-origin of ``joint_6`` (frame ID 12, which is ``data.oMi[6]``).
+Wraps the hex_dynamic compiled library.  The end-effector is ``joint_6``
+(``data.oMi[6]``) when ``end_pose`` is None; otherwise it is the last joint
+frame composed with the tool offset ``[x, y, z, qw, qx, qy, qz]``.
 """
 
 import numpy as np
 import hex_dynamic as hd
 
-from math_utils import angle_norm, rot2quat, trans2se3
+from math_utils import angle_norm, part2trans, rot2quat
 
 
 class Kinematics:
     """Kinematics solver for a given URDF model."""
 
-    def __init__(self, model_path: str):
+    def __init__(
+        self,
+        model_path: str,
+        end_effector_name: str = "joint_6",
+        end_pose: np.ndarray | None = None,
+        gravity: np.ndarray | list | None = None,
+    ):
+        gravity_arr = np.asarray(
+            gravity if gravity is not None else [0.0, 0.0, -9.81],
+            dtype=np.float64,
+        )
         self.model = hd.parse_urdf_file(model_path)
         self.data = self.model.createData()
         self.lower_limit = np.asarray(self.model.lowerPositionLimit, dtype=np.float64)
         self.upper_limit = np.asarray(self.model.upperPositionLimit, dtype=np.float64)
-        # End-effector: joint_6 origin
-        self.ee_frame_id = self.model.getFrameId("joint_6")   # 12
-        self.ee_oMi_index = 6                                 # oMi index
+        self.ee_oMi_index = self.model.njoints - 1
+        self.end_pose = (
+            np.asarray(end_pose, dtype=np.float64) if end_pose is not None else None
+        )
+        self.dyn = hd.DynUtil(
+            model_path,
+            end_effector_name,
+            gravity=gravity_arr,
+            end_pose=self.end_pose,
+        )
 
     def forward_kinematics(self, q: np.ndarray) -> tuple:
         """Compute forward kinematics for the given joint angles.
@@ -33,6 +51,8 @@ class Kinematics:
         """
         hd.forwardKinematics(self.model, self.data, q)
         H = self.data.oMi[self.ee_oMi_index].homogeneous
+        if self.end_pose is not None:
+            H = H @ part2trans(self.end_pose[:3], self.end_pose[3:])
         pos = H[:3, 3].copy()
         quat = rot2quat(H[:3, :3])
         return pos, quat
@@ -41,116 +61,23 @@ class Kinematics:
         self,
         target_pose: np.ndarray,
         start_q: np.ndarray,
-        dt: float = 1e-1,
-        exit_eps: float = 1e-3,
-        feasible_eps: float = 1e-2,
-        damp: float = 1e-12,
-        max_iter: int = 300,
-        pinv_dt: float = 0.1,
+        eps: float = 1e-3,
+        **_ignored,
     ) -> tuple:
-        """Numerical inverse kinematics using damped least squares.
-
-        Falls back to a joint-Jacobian pseudoinverse solver (as in
-        ``hexdynutil.py``) when the primary solver does not converge.
+        """Analytic inverse kinematics for archer_y6 via DynUtil.
 
         Args:
-            target_pose: 4x4 homogeneous matrix representing the desired
-                         end-effector pose.
-            start_q:  (6,) initial guess for the joint angles.
-            dt:       Step scale for the joint update.
-            exit_eps: Convergence threshold on the se3 error norm.
-            feasible_eps: Threshold below which the solution is considered
-                          feasible even if not fully converged.
-            damp:     Damping factor for least squares / pseudoinverse.
-            max_iter: Maximum number of solver iterations.
+            target_pose: 7-element array [x, y, z, qw, qx, qy, qz].
+            start_q:  (6,) joint angles used for multi-solution branch selection.
+            eps:      Numerical stability threshold.
 
         Returns:
             (q, success, iterations) where q is the (6,) joint angles,
-            success is a bool, and iterations is the number of iterations used.
+            success is a bool, and iterations is always 1 for analytic IK.
         """
-        q, success, iters = self._inverse_kinematics_dls(
-            target_pose, start_q, dt, exit_eps, feasible_eps, damp, max_iter,
+        success, q = self.dyn.inverseKinematicsAnalyticArcherY6(
+            np.asarray(target_pose, dtype=np.float64),
+            np.asarray(start_q, dtype=np.float64),
+            eps,
         )
-        if success:
-            return q, True, iters
-
-        q_fb, success_fb, iters_fb = self._inverse_kinematics_pinv(
-            target_pose, start_q, pinv_dt, exit_eps, feasible_eps, damp, max_iter,
-        )
-        if success_fb:
-            return q_fb, True, iters + iters_fb
-        return q_fb, False, iters + iters_fb
-
-    def _body_frame_error(self, q: np.ndarray, target_pose: np.ndarray) -> np.ndarray:
-        hd.forwardKinematics(self.model, self.data, q)
-        current_H = self.data.oMi[self.ee_oMi_index].homogeneous
-        T_err_body = np.linalg.inv(current_H) @ target_pose
-        return trans2se3(T_err_body)
-
-    def _inverse_kinematics_dls(
-        self,
-        target_pose: np.ndarray,
-        start_q: np.ndarray,
-        dt: float,
-        exit_eps: float,
-        feasible_eps: float,
-        damp: float,
-        max_iter: int,
-    ) -> tuple:
-        q = start_q.astype(np.float64).copy()
-
-        for it in range(max_iter):
-            error_body = self._body_frame_error(q, target_pose)
-            err_norm = float(np.linalg.norm(error_body))
-            if err_norm < exit_eps:
-                return q, True, it + 1
-
-            hd.computeJointJacobians(self.model, self.data, q)
-            J = hd.getFrameJacobian(
-                self.model, self.data, self.ee_frame_id, hd.ReferenceFrame.LOCAL
-            )
-            J = np.asarray(J, dtype=np.float64)
-
-            # Damped least squares: dq = J^T (J J^T + λ² I)^{-1} err
-            λ2 = damp * damp
-            A = J @ J.T + λ2 * np.eye(6)
-            b = error_body
-            try:
-                dq = J.T @ np.linalg.solve(A, b)
-            except np.linalg.LinAlgError:
-                dq = J.T @ np.linalg.lstsq(A, b, rcond=None)[0]
-
-            q = q + dt * dq.flatten()
-            q = angle_norm(q)
-
-        final_err = float(np.linalg.norm(self._body_frame_error(q, target_pose)))
-        return q, final_err < feasible_eps, max_iter
-
-    def _inverse_kinematics_pinv(
-        self,
-        target_pose: np.ndarray,
-        start_q: np.ndarray,
-        dt: float,
-        exit_eps: float,
-        feasible_eps: float,
-        damp: float,
-        max_iter: int,
-    ) -> tuple:
-        q = start_q.astype(np.float64).copy()
-
-        for it in range(max_iter):
-            error_body = self._body_frame_error(q, target_pose)
-            err_norm = float(np.linalg.norm(error_body))
-            if err_norm < exit_eps:
-                return q, True, it + 1
-
-            J = hd.computeJointJacobian(
-                self.model, self.data, q, self.ee_oMi_index,
-            )
-            J = np.asarray(J, dtype=np.float64)
-            dq = np.linalg.pinv(J, rcond=damp) @ error_body
-            q = hd.integrate(self.model, q, (dt * dq).flatten())
-            q = angle_norm(q)
-
-        final_err = float(np.linalg.norm(self._body_frame_error(q, target_pose)))
-        return q, final_err < feasible_eps, max_iter
+        return angle_norm(np.asarray(q, dtype=np.float64)), bool(success), 1

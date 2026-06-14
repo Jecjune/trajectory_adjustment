@@ -11,6 +11,7 @@ processed sample is updated. Optionally ``joint_feedback`` can be kept in sync
 """
 
 import copy
+import csv
 import json
 import os
 import sys
@@ -22,7 +23,7 @@ import numpy as np
 
 import config
 from kinematics import Kinematics
-from math_utils import angle_norm, part2trans
+from math_utils import angle_norm
 
 
 # ---------------------------------------------------------------------------
@@ -186,15 +187,138 @@ def summarize_approximate_errors(
     """
     max_err = 0.0
     for idx in failed_indices:
-        q_adj = np.array(output["samples"][idx]["positions_rad"], dtype=np.float64)
-        q_orig = np.array(
-            original["samples"][idx]["positions_rad"], dtype=np.float64,
-        )
-        pos_adj, _ = kin.forward_kinematics(q_adj)
-        pos_orig, _ = kin.forward_kinematics(q_orig)
-        pos_err = float(np.linalg.norm(pos_adj - (pos_orig + offset)))
+        pos_err = _frame_position_error(kin, output, original, idx, offset)
         max_err = max(max_err, pos_err)
     return len(failed_indices), max_err
+
+
+def _frame_position_error(
+    kin: Kinematics,
+    output: dict,
+    original: dict,
+    sample_index: int,
+    offset: np.ndarray,
+) -> float:
+    """Return ‖FK(adjusted) − (FK(original) + offset)‖ for one sample."""
+    q_adj = np.array(
+        output["samples"][sample_index]["positions_rad"], dtype=np.float64,
+    )
+    q_orig = np.array(
+        original["samples"][sample_index]["positions_rad"], dtype=np.float64,
+    )
+    pos_adj, _ = kin.forward_kinematics(q_adj)
+    pos_orig, _ = kin.forward_kinematics(q_orig)
+    return float(np.linalg.norm(pos_adj - (pos_orig + offset)))
+
+
+def collect_approximate_ik_issues(
+    kin: Kinematics,
+    output: dict,
+    original: dict,
+    failed_indices: set[int],
+    offset: np.ndarray,
+    held_indices: set[int] | None = None,
+) -> list[dict]:
+    """Build issue records for frames that used an approximate IK solution."""
+    held_indices = held_indices or set()
+    issues = []
+    for idx in sorted(failed_indices):
+        sample = output["samples"][idx]
+        orig_sample = original["samples"][idx]
+        q_adj = np.array(sample["positions_rad"], dtype=np.float64)
+        q_orig = np.array(orig_sample["positions_rad"], dtype=np.float64)
+        pos_adj, _ = kin.forward_kinematics(q_adj)
+        pos_orig, _ = kin.forward_kinematics(q_orig)
+        pos_target = pos_orig + offset
+        pos_err = float(np.linalg.norm(pos_adj - pos_target))
+        issues.append({
+            "sample_index": idx,
+            "frame_index": sample.get("frame_index", idx),
+            "reason": "ik_approximate",
+            "positions_rad_original": q_orig.tolist(),
+            "positions_rad_adjusted": q_adj.tolist(),
+            "end_effector_position_original_m": pos_orig.tolist(),
+            "end_effector_position_target_m": pos_target.tolist(),
+            "end_effector_position_achieved_m": pos_adj.tolist(),
+            "position_error_m": pos_err,
+            "held_last_good": int(idx in held_indices),
+        })
+    return issues
+
+
+def apply_hold_last_good_on_ik_failure(
+    output: dict,
+    selected_indices: list[int],
+    failed_indices: set[int],
+    *,
+    sync_joint_feedback: bool,
+) -> tuple[set[int], set[int]]:
+    """Replace IK-failed frames with the last successfully solved joint angles.
+
+    Walks frames in ``selected_indices`` order.  Failed frames copy
+    ``last_good_q`` when available; otherwise the approximate IK result is kept.
+
+    Returns:
+        (held_indices, remaining_failed_indices)
+    """
+    held_indices: set[int] = set()
+    remaining_failed: set[int] = set()
+    last_good_q: list[float] | None = None
+
+    for idx in selected_indices:
+        if idx not in failed_indices:
+            last_good_q = output["samples"][idx]["positions_rad"]
+            continue
+
+        if last_good_q is not None:
+            sample = output["samples"][idx]
+            sample["positions_rad"] = list(last_good_q)
+            if sync_joint_feedback:
+                _sync_joint_feedback(sample, last_good_q)
+            held_indices.add(idx)
+        else:
+            remaining_failed.add(idx)
+
+    return held_indices, remaining_failed
+
+
+_ISSUES_CSV_HEADER = [
+    "sample_index",
+    "frame_index",
+    "reason",
+    "q0_orig", "q1_orig", "q2_orig", "q3_orig", "q4_orig", "q5_orig",
+    "q0_adj", "q1_adj", "q2_adj", "q3_adj", "q4_adj", "q5_adj",
+    "ee_orig_x_m", "ee_orig_y_m", "ee_orig_z_m",
+    "ee_target_x_m", "ee_target_y_m", "ee_target_z_m",
+    "ee_achieved_x_m", "ee_achieved_y_m", "ee_achieved_z_m",
+    "position_error_m",
+    "held_last_good",
+]
+
+
+def write_issues_output(path: str, *, issues: list[dict]) -> None:
+    """Overwrite the issues CSV with approximate-IK sample details."""
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(_ISSUES_CSV_HEADER)
+        for issue in issues:
+            q_orig = issue["positions_rad_original"]
+            q_adj = issue["positions_rad_adjusted"]
+            pos_orig = issue["end_effector_position_original_m"]
+            pos_target = issue["end_effector_position_target_m"]
+            pos_adj = issue["end_effector_position_achieved_m"]
+            writer.writerow([
+                issue["sample_index"],
+                issue["frame_index"],
+                issue["reason"],
+                *q_orig,
+                *q_adj,
+                *pos_orig,
+                *pos_target,
+                *pos_adj,
+                issue["position_error_m"],
+                issue["held_last_good"],
+            ])
 
 
 def _count_limit_violation_samples(kin: Kinematics, samples: list) -> int:
@@ -212,6 +336,7 @@ def _print_run_summary(
     n: int,
     elapsed: float,
     ik_converged: int,
+    held_count: int = 0,
     approx_count: int,
     approx_max_err_m: float,
     max_pe_m: float,
@@ -221,6 +346,8 @@ def _print_run_summary(
     limit_sample_violations: int,
     warnings: list[str],
     output_path: str | None = None,
+    issues_output_path: str | None = None,
+    issues_count: int = 0,
     success: bool,
     error_message: str | None = None,
 ) -> None:
@@ -249,10 +376,18 @@ def _print_run_summary(
     print(f"  {sep}")
     print("  IK 求解")
     _line("已收敛", f"{ik_converged} / {n}  ({_pct(ik_converged, n)})")
+    if held_count > 0:
+        _line("沿用上一成功解", f"{held_count} / {n}  ({_pct(held_count, n)})")
     if approx_count > 0:
         _line("近似解", f"{approx_count} / {n}  ({_pct(approx_count, n)})")
         if config.ALLOW_IK_APPROXIMATE:
             _line("说明", "已启用 ALLOW_IK_APPROXIMATE，近似帧已写入输出", indent=4)
+        if issues_output_path:
+            _line(
+                "近似解明细",
+                f"已写入 {issues_output_path}（{issues_count} 条）",
+                indent=4,
+            )
 
     print(f"  {sep}")
     print("  末端位置误差")
@@ -304,15 +439,25 @@ def _process_batch(args: tuple) -> list[tuple[int, list[float], bool, int]]:
     """Process a batch of samples.  Each sample is handled independently.
 
     Args:
-        args: (model_path, batch_indices, batch_samples, ik_kwargs, offset_array)
+        args: (model_path, batch_indices, batch_samples, ik_kwargs,
+               offset_array, dyn_cfg)
 
     Returns:
         List of (frame_idx, q_new, success, iters).
     """
-    model_path, batch_indices, batch_samples, ik_kwargs, offset_arr = args
+    model_path, batch_indices, batch_samples, ik_kwargs, offset_arr, dyn_cfg = args
     offset = np.array(offset_arr, dtype=np.float64)
+    end_pose = (
+        np.array(dyn_cfg["end_pose"], dtype=np.float64)
+        if dyn_cfg["end_pose"] is not None
+        else None
+    )
 
-    kin = Kinematics(model_path)
+    kin = Kinematics(
+        model_path,
+        end_effector_name=dyn_cfg["end_effector_name"],
+        end_pose=end_pose,
+    )
     results = []
 
     for idx, sample in zip(batch_indices, batch_samples):
@@ -320,11 +465,11 @@ def _process_batch(args: tuple) -> list[tuple[int, list[float], bool, int]]:
 
         # Forward kinematics
         pos, quat = kin.forward_kinematics(q_orig)
-        target_pose = part2trans(pos + offset, quat)
+        target_pose = np.concatenate([pos + offset, quat])
 
         # IK – use original q as start for independence
         q_new, success, iters = kin.inverse_kinematics(
-            target_pose, q_orig, **ik_kwargs,
+            target_pose, q_orig, eps=ik_kwargs["eps"],
         )
 
         q_normalized = angle_norm(q_new)
@@ -376,11 +521,15 @@ def main() -> int:
     print(f"Model:     {config.MODEL_PATH}")
     print(f"Input:     {config.INPUT_JSON}")
     print(f"Output:    {config.OUTPUT_JSON}")
+    print(f"Issues:    {config.ISSUES_OUTPUT}")
     print(f"Stride:    {config.STRIDE}")
     print(f"Offset:    ({config.TRANSLATION_DX}, {config.TRANSLATION_DY}, "
           f"{config.TRANSLATION_DZ})")
     print(f"Sync joint_feedback: {config.SYNC_JOINT_FEEDBACK}")
     print(f"Allow IK approximate: {config.ALLOW_IK_APPROXIMATE}")
+    print(f"Hold last good on IK failure: {config.HOLD_LAST_GOOD_ON_IK_FAILURE}")
+    print(f"End effector:  {config.END_EFFECTOR_NAME}")
+    print(f"IK method:     analytic (ArcherY6)")
     print()
 
     if not Path(config.MODEL_PATH).is_file():
@@ -392,7 +541,15 @@ def main() -> int:
 
     # ---- Initialise kinematics -------------------------------------------
     print("Loading URDF model …")
-    kin = Kinematics(config.MODEL_PATH)
+    kin = Kinematics(
+        config.MODEL_PATH,
+        end_effector_name=config.END_EFFECTOR_NAME,
+        end_pose=(
+            np.array(config.END_POSE, dtype=np.float64)
+            if config.END_POSE is not None
+            else None
+        ),
+    )
 
     # ---- Load original & deep-copy for output ----------------------------
     print(f"Loading {config.INPUT_JSON} …")
@@ -425,13 +582,10 @@ def main() -> int:
     print(f"  workers: {num_workers}")
 
     # Prepare IK kwargs (passed to each worker)
-    ik_kwargs = {
-        "dt": config.IK_DT,
-        "pinv_dt": config.IK_PINV_DT,
-        "exit_eps": config.IK_EXIT_EPS,
-        "feasible_eps": config.IK_FEASIBLE_EPS,
-        "damp": config.IK_DAMP,
-        "max_iter": config.IK_MAX_ITER,
+    ik_kwargs = {"eps": config.IK_EPS}
+    dyn_cfg = {
+        "end_effector_name": config.END_EFFECTOR_NAME,
+        "end_pose": config.END_POSE,
     }
 
     # Split work into balanced batches
@@ -446,7 +600,7 @@ def main() -> int:
         batch_samples = [output["samples"][i] for i in batch_indices]
         batches.append(
             (config.MODEL_PATH, batch_indices, batch_samples,
-             ik_kwargs, offset.tolist())
+             ik_kwargs, offset.tolist(), dyn_cfg)
         )
 
     print(f"  batches: {len(batches)}  (max {batch_size} frames each)")
@@ -465,8 +619,19 @@ def main() -> int:
             sync_joint_feedback=config.SYNC_JOINT_FEEDBACK,
         )
 
+    raw_failed_indices = failed_indices
+    held_indices: set[int] = set()
+    if config.HOLD_LAST_GOOD_ON_IK_FAILURE and raw_failed_indices:
+        held_indices, failed_indices = apply_hold_last_good_on_ik_failure(
+            output,
+            selected_indices,
+            raw_failed_indices,
+            sync_joint_feedback=config.SYNC_JOINT_FEEDBACK,
+        )
+
+    ik_converged = n - len(raw_failed_indices)
+    held_count = len(held_indices)
     ik_failures = len(failed_indices)
-    ik_converged = n - ik_failures
     elapsed = time.perf_counter() - start_t
 
     # ---- Stamp metadata ---------------------------------------------------
@@ -484,6 +649,11 @@ def main() -> int:
             kin, output, failed_indices, original, offset,
         )
 
+    approximate_issues = collect_approximate_ik_issues(
+        kin, output, original, raw_failed_indices, offset, held_indices,
+    )
+    write_issues_output(config.ISSUES_OUTPUT, issues=approximate_issues)
+
     # ---- Validate ----------------------------------------------------------
     selected = [output["samples"][i] for i in selected_indices]
 
@@ -496,7 +666,13 @@ def main() -> int:
     struct_errors = validate_structure(original, output)
     limit_violations, limit_errors = validate_joint_limits(kin, selected)
 
-    exclude_from_roundtrip = failed_indices if config.ALLOW_IK_APPROXIMATE else None
+    exclude_from_roundtrip: set[int] | None = set()
+    if config.ALLOW_IK_APPROXIMATE:
+        exclude_from_roundtrip |= failed_indices
+    if config.HOLD_LAST_GOOD_ON_IK_FAILURE:
+        exclude_from_roundtrip |= held_indices
+    if not exclude_from_roundtrip:
+        exclude_from_roundtrip = None
     exceeded, max_pe = verify_roundtrip(
         kin,
         selected,
@@ -530,6 +706,7 @@ def main() -> int:
             n=n,
             elapsed=elapsed,
             ik_converged=ik_converged,
+            held_count=held_count,
             approx_count=approx_count,
             approx_max_err_m=approx_max_err_m,
             max_pe_m=max_pe,
@@ -538,6 +715,8 @@ def main() -> int:
             limit_joint_violations=limit_violations,
             limit_sample_violations=limit_sample_violations,
             warnings=warning_messages,
+            issues_output_path=config.ISSUES_OUTPUT,
+            issues_count=len(approximate_issues),
             success=False,
             error_message=error_message,
         )
@@ -551,6 +730,7 @@ def main() -> int:
         n=n,
         elapsed=elapsed,
         ik_converged=ik_converged,
+        held_count=held_count,
         approx_count=approx_count,
         approx_max_err_m=approx_max_err_m,
         max_pe_m=max_pe,
@@ -560,6 +740,8 @@ def main() -> int:
         limit_sample_violations=limit_sample_violations,
         warnings=warning_messages,
         output_path=config.OUTPUT_JSON,
+        issues_output_path=config.ISSUES_OUTPUT,
+        issues_count=len(approximate_issues),
         success=True,
     )
     return 0

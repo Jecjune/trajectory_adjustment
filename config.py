@@ -1,20 +1,19 @@
 MODEL_PATH = "xpkg_urdf_archer_y6.urdf"
 INPUT_JSON = "rawdata/cam1.json"
-OUTPUT_JSON = "adjusted_trajectory.json"
+OUTPUT_JSON = "adjdata/adj_cam.json"
+ISSUES_OUTPUT = "output.csv"
 STRIDE = 1
 
 # Translation offset (meters)
 TRANSLATION_DX = -0.1
 TRANSLATION_DY = 0.0
-TRANSLATION_DZ = 0.0
+TRANSLATION_DZ = -0.05
 
-# IK solver parameters
-IK_DT = 1.0  # DLS step scale per iteration (1.0 = full correction step)
-IK_PINV_DT = 0.1  # integrate step for pseudoinverse fallback solver
-IK_EXIT_EPS = 1e-3
-IK_FEASIBLE_EPS = 1e-2
-IK_DAMP = 1e-12
-IK_MAX_ITER = 300
+# Analytic IK (DynUtil.inverseKinematicsAnalyticArcherY6)
+END_EFFECTOR_NAME = "link_6"
+# [x, y, z, qw, qx, qy, qz]
+END_POSE = [0.0, 0.0, 0.15, 0.7071068, 0.0, -0.7071068, 0.0]
+IK_EPS = 1e-3
 
 # Parallel workers (0 = auto-detect CPU count)
 NUM_WORKERS = 0
@@ -28,5 +27,9 @@ ROUNDTRIP_POS_TOL_M = 0.01
 SYNC_JOINT_FEEDBACK = True
 
 # When True, IK 未收敛时仍写入近似关节角，并在输出中汇总近似帧数量与最大误差。
-# When False, 任一帧 IK 失败则不写输出文件。
+# When False, 任一帧 IK 失败则直接退出。
 ALLOW_IK_APPROXIMATE = True
+
+# When True, IK 未收敛时沿用上一帧成功求解的关节角，直到下一帧 IK 成功；
+# 若失败帧之前尚无成功帧，则仍保留近似解。
+HOLD_LAST_GOOD_ON_IK_FAILURE = True

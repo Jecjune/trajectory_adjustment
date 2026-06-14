@@ -45,18 +45,19 @@ pip install -r requirements.txt
 | `MODEL_PATH` | 机械臂 URDF 模型路径 | `xpkg_urdf_archer_y6.urdf` |
 | `INPUT_JSON` | 输入轨迹 JSON | `cam1.json` |
 | `OUTPUT_JSON` | 输出轨迹 JSON | `adjusted_trajectory.json` |
+| `ISSUES_OUTPUT` | 近似 IK 问题点明细 CSV（每次运行覆盖重写） | `output.csv` |
 | `STRIDE` | 采样步长，每隔 N 帧处理一帧 | `1`（处理全部帧） |
-| `TRANSLATION_DX/DY/DZ` | 末端位置偏移（米），加在基坐标系 XYZ 上 | `-0.05, 0, 0` |
-| `IK_DT` | 主 IK 求解器（阻尼最小二乘）每步缩放 | `1.0` |
-| `IK_PINV_DT` | 备用 IK 求解器（伪逆 + integrate）步长 | `0.1` |
-| `IK_EXIT_EPS` | IK 收敛阈值 | `1e-3` |
-| `IK_FEASIBLE_EPS` | IK 可行解阈值 | `1e-2` |
-| `IK_DAMP` | 阻尼 / 伪逆正则化系数 | `1e-12` |
-| `IK_MAX_ITER` | 单帧最大迭代次数 | `300` |
+| `TRANSLATION_DX/DY/DZ` | 末端位置偏移（米），加在基坐标系 XYZ 上 | `-0.1, 0, 0` |
+| `END_EFFECTOR_NAME` | 末端坐标系名称（与 FK/IK 一致） | `joint_6` |
+| `END_POSE` | 工具偏移 `[x,y,z,qw,qx,qy,qz]`，`None` 时末端为 `joint_6`（`oMi[6]`）；有值时 FK/IK 均在最后一关节上叠加该变换 | `None` |
+| `IK_EPS` | 解析 IK 数值稳定性阈值 | `1e-3` |
 | `NUM_WORKERS` | 并行进程数，`0` 表示自动检测 CPU 核心数 | `0` |
 | `ROUNDTRIP_POS_TOL_M` | 往返验证允许的最大末端位置误差（米） | `0.01`（10 mm） |
 | `SYNC_JOINT_FEEDBACK` | 是否同步更新 `joint_feedback` | `True` |
-| `ALLOW_IK_APPROXIMATE` | IK 失败时是否仍写入近似解 | `False` |
+| `ALLOW_IK_APPROXIMATE` | IK 失败时是否仍写入近似解 | `True` |
+| `HOLD_LAST_GOOD_ON_IK_FAILURE` | IK 失败时是否沿用上一帧成功关节角 | `False` |
+
+IK 使用 `hex_dynamic.DynUtil.inverseKinematicsAnalyticArcherY6` 几何解析解。目标不可达或关节超限时可能返回 `success=False`，此时仍会给出 clamp 后的关节角；是否写入输出由 `ALLOW_IK_APPROXIMATE` 控制。
 
 ### 偏移量示例
 
@@ -102,6 +103,15 @@ IK approximate frames: 19/12802, max error 995.0 mm
 ```
 
 近似帧不参与往返位置误差阈值检查；已收敛帧仍须满足 `ROUNDTRIP_POS_TOL_M`。近似帧统计仅打印在终端，不写入输出 JSON。
+
+### `HOLD_LAST_GOOD_ON_IK_FAILURE` 选项
+
+| 值 | 行为 |
+|----|------|
+| `False` | IK 失败帧写入近似解（或受 `ALLOW_IK_APPROXIMATE` 约束） |
+| `True` | IK 失败帧改为写入**上一帧 IK 成功**的关节角，直到下一帧 IK 成功；若开头连续失败且尚无成功帧，仍保留近似解 |
+
+启用后终端摘要会额外显示「沿用上一成功解」计数；`output.csv` 中对应行 `held_last_good=1`。沿用帧不参与往返位置误差阈值检查。
 
 ---
 
@@ -186,6 +196,10 @@ trajectory_adjustment/
 ---
 
 ## 常见问题
+
+**Q: IK 使用什么求解方法？**
+
+A: Archer Y6 专用几何解析 IK（`inverseKinematicsAnalyticArcherY6`），每帧 O(1) 求解，不再使用数值迭代。
 
 **Q: 偏移是在哪个坐标系下施加的？**
 
