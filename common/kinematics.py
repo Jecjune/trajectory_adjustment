@@ -8,7 +8,7 @@ frame composed with the tool offset ``[x, y, z, qw, qx, qy, qz]``.
 import numpy as np
 import hex_dynamic as hd
 
-from math_utils import angle_norm, part2trans, rot2quat
+from common.math_utils import angle_norm, part2trans, rot2quat
 
 
 class Kinematics:

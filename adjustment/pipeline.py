@@ -19,11 +19,16 @@ import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+# Ensure the project root is on sys.path so sibling packages can be imported.
+_proj_root = str(Path(__file__).resolve().parent.parent)
+if _proj_root not in sys.path:
+    sys.path.insert(0, _proj_root)
+
 import numpy as np
 
-import config
-from kinematics import Kinematics
-from math_utils import angle_norm
+from adjustment import config
+from common.kinematics import Kinematics
+from common.math_utils import angle_norm
 
 
 # ---------------------------------------------------------------------------
@@ -107,7 +112,7 @@ def validate_structure(original: dict, adjusted: dict) -> list[str]:
     errors = []
 
     # Top-level keys that may be added by the pipeline are allowed
-    allowed_new_keys = {"stride", "translation_offset"}
+    allowed_new_keys: set[str] = set()
     orig_keys = set(original.keys())
     adj_keys = set(adjusted.keys()) - allowed_new_keys
     missing = orig_keys - adj_keys
@@ -633,14 +638,6 @@ def main() -> int:
     held_count = len(held_indices)
     ik_failures = len(failed_indices)
     elapsed = time.perf_counter() - start_t
-
-    # ---- Stamp metadata ---------------------------------------------------
-    output["stride"] = config.STRIDE
-    output["translation_offset"] = {
-        "dx": config.TRANSLATION_DX,
-        "dy": config.TRANSLATION_DY,
-        "dz": config.TRANSLATION_DZ,
-    }
 
     approx_count = 0
     approx_max_err_m = 0.0
