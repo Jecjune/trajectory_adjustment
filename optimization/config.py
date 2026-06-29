@@ -24,6 +24,11 @@ A_MAX_RAD_S2 = 30.0
 UPDATE_VELOCITIES = True
 SYNC_JOINT_FEEDBACK = True
 
+# Joint angle limits (rad); used for validation only.
+# Length must match joint_count. Set to None to skip limit validation.
+JOINT_LOWER_LIMIT_RAD = None   # e.g. [-3.14, -3.14, -3.14, -3.14, -3.14, -3.14]
+JOINT_UPPER_LIMIT_RAD = None   # e.g. [ 3.14,  3.14,  3.14,  3.14,  3.14,  3.14]
+
 # Validation (measured against raw recording)
 MAX_TRACKING_ERR_RAD = 0.15
 MAX_VEL_VIOLATION_RAD_S = 1.0
