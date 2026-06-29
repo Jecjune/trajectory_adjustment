@@ -7,13 +7,6 @@ dependency beyond numpy and hex_dynamic.
 import numpy as np
 
 
-def hat(v: np.ndarray) -> np.ndarray:
-    """Convert a 3-vector to a 3x3 skew-symmetric matrix."""
-    return np.array([[0, -v[2], v[1]],
-                     [v[2], 0, -v[0]],
-                     [-v[1], v[0], 0]])
-
-
 def angle_norm(q: np.ndarray) -> np.ndarray:
     """Normalize joint angles to [-pi, pi]."""
     return (q + np.pi) % (2 * np.pi) - np.pi
@@ -82,63 +75,3 @@ def part2trans(pos: np.ndarray, quat: np.ndarray) -> np.ndarray:
     T[:3, :3] = quat2rot(quat)
     T[:3, 3] = pos
     return T
-
-
-def trans2part(T: np.ndarray) -> tuple:
-    """Decompose a 4x4 homogeneous transform into position and quaternion.
-
-    Returns:
-        (pos, quat) where pos is (3,) and quat is (4,) [w, x, y, z].
-    """
-    pos = T[:3, 3].copy()
-    quat = rot2quat(T[:3, :3])
-    return pos, quat
-
-
-def trans_inv(T: np.ndarray) -> np.ndarray:
-    """Invert a 4x4 homogeneous transform efficiently."""
-    R = T[:3, :3]
-    t = T[:3, 3]
-    Tinv = np.eye(4)
-    Tinv[:3, :3] = R.T
-    Tinv[:3, 3] = -R.T @ t
-    return Tinv
-
-
-def _rot_log(R: np.ndarray) -> np.ndarray:
-    """Logarithm of a 3x3 rotation matrix, returning a 3-vector.
-
-    The result is the axis-angle representation: norm is the angle,
-    direction is the axis.
-    """
-    tr = np.clip((np.trace(R) - 1) / 2, -1, 1)
-    theta = np.arccos(tr)
-
-    if np.abs(theta) < 1e-12:
-        return np.zeros(3)
-
-    if np.abs(theta - np.pi) < 1e-8:
-        # 180-degree case: find eigenvector
-        A = R + np.eye(3)
-        # Find a non-zero column
-        for i in range(3):
-            v = A[:, i]
-            if np.linalg.norm(v) > 1e-8:
-                w = v / np.linalg.norm(v)
-                return theta * w
-        return np.zeros(3)
-
-    w_hat = (R - R.T) / (2 * np.sin(theta))
-    w = np.array([w_hat[2, 1], w_hat[0, 2], w_hat[1, 0]])
-    return theta * w
-
-
-def trans2se3(T: np.ndarray) -> np.ndarray:
-    """Convert a 4x4 homogeneous transform to a 6D se3 twist vector.
-
-    Returns:
-        se3 vector (6,) = [p; log(R)], where log(R) is axis-angle.
-    """
-    p = T[:3, 3].copy()
-    omega = _rot_log(T[:3, :3])
-    return np.concatenate([p, omega])

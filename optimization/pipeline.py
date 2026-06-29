@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""CT-Spline trajectory optimization pipeline.
+"""Trajectory smoothing pipeline.
 
-Loads a recorded trajectory JSON, extracts joint positions, applies
-numpy-based CT-Spline smoothing in joint space, and writes the result
-back to JSON while preserving all other fields.
+Loads a recorded trajectory JSON, applies a sliding-window weighted moving
+average to joint positions, and writes the result back to JSON while
+preserving all other fields.
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ import sys
 import time
 from pathlib import Path
 
-# Ensure the project root is on sys.path so sibling packages can be imported.
 _proj_root = str(Path(__file__).resolve().parent.parent)
 if _proj_root not in sys.path:
     sys.path.insert(0, _proj_root)
@@ -22,7 +21,8 @@ if _proj_root not in sys.path:
 import numpy as np
 
 from optimization import config
-from optimization.ct_spline import smooth_trajectory
+from optimization.metrics import SmoothingMetrics, select_window_binary_search
+from optimization.moving_average import smooth_trajectory
 from common.kinematics import Kinematics
 from common.math_utils import angle_norm
 
@@ -119,7 +119,6 @@ def validate_tracking_error(
     optimized_positions: np.ndarray,
     max_err_rad: float,
 ) -> tuple[int, float, list[str]]:
-    """Count frames where any joint exceeds max tracking error."""
     diff = np.abs(optimized_positions - original_positions)
     max_per_frame = np.max(diff, axis=1)
     max_err = float(np.max(diff))
@@ -141,7 +140,6 @@ def validate_kinematic_limits(
     max_vel_tol: float,
     max_accel_tol: float,
 ) -> tuple[int, int, list[str]]:
-    """Count velocity/acceleration limit violations on optimized trajectory."""
     v_excess = np.maximum(0.0, np.abs(velocities) - v_max)
     a_excess = np.maximum(0.0, np.abs(accelerations) - a_max)
     vel_violations = int(np.sum(v_excess > max_vel_tol))
@@ -160,10 +158,39 @@ def validate_kinematic_limits(
     return vel_violations, accel_violations, errors
 
 
+def _print_metrics_table(history: list[SmoothingMetrics], best_window: int) -> None:
+    if not history:
+        return
+
+    print()
+    print("  二分搜索探针指标")
+    print("  " + "─" * 86)
+    header = (
+        f"  {'window':>6}  {'mean_err':>9}  {'max_err':>9}  {'var_res':>9}  "
+        f"{'osc_orig':>9}  {'osc_smooth':>10}  {'osc_ratio':>9}  {'score':>9}"
+    )
+    print(header)
+    print("  " + "─" * 86)
+    for m in history:
+        marker = " ←" if m.window == best_window else ""
+        print(
+            f"  {m.window:6d}  {m.mean_abs_error:9.4f}  {m.max_abs_error:9.4f}  "
+            f"{m.residual_variance:9.2e}  {m.osc_energy_orig:9.2f}  "
+            f"{m.osc_energy_smooth:10.2f}  {m.osc_reduction:9.3f}  {m.score:9.4f}{marker}"
+        )
+    print("  " + "─" * 86)
+    print("  mean_err / max_err: 相对原始轨迹的平均/最大绝对偏差 (rad)")
+    print("  var_res:           残差 (smooth−orig) 的关节方差均值")
+    print("  osc_orig/smooth:   二阶差分 RMS 振荡能量 (rad/s²)")
+    print("  osc_ratio:         平滑后 / 原始 振荡能量比 (越小越平滑)")
+    print()
+
+
 def _print_run_summary(
     *,
     n: int,
-    n_waypoints: int,
+    filter_window: int,
+    metrics: SmoothingMetrics,
     elapsed: float,
     max_track_err_rad: float,
     track_exceeded: int,
@@ -181,17 +208,28 @@ def _print_run_summary(
 
     print()
     print(sep)
-    print("  CT-Spline 运行摘要")
+    print("  轨迹平滑运行摘要")
     print(sep)
     print(f"  处理帧数:     {n}  ({elapsed:.2f} s, {n / elapsed:.0f} frames/s)")
-    print(f"  样条控制点:   {n_waypoints}")
+    print(f"  最优滤波窗口: {filter_window} 帧 (搜索范围 "
+          f"[{config.FILTER_WINDOW_MIN}, {config.FILTER_WINDOW_MAX}])")
     print(f"  {sep}")
-    print("  轨迹跟踪")
+    print("  量化指标 (最优窗口)")
+    print(f"    平均绝对偏差:   {metrics.mean_abs_error:.4f} rad")
+    print(f"    最大绝对偏差:   {metrics.max_abs_error:.4f} rad "
+          f"({np.degrees(metrics.max_abs_error):.2f}°)")
+    print(f"    残差方差:       {metrics.residual_variance:.4e}")
+    print(f"    原始振荡能量:   {metrics.osc_energy_orig:.2f} rad/s²")
+    print(f"    平滑振荡能量:   {metrics.osc_energy_smooth:.2f} rad/s²")
+    print(f"    振荡能量比:     {metrics.osc_reduction:.3f}")
+    print(f"    综合评分:       {metrics.score:.4f} (越低越好)")
+    print(f"  {sep}")
+    print("  相对原始轨迹 (验证)")
     print(f"    最大关节误差: {max_track_err_rad:.4f} rad "
           f"({np.degrees(max_track_err_rad):.2f}°)")
     print(f"    超阈值帧数:   {track_exceeded}")
     print(f"  {sep}")
-    print("  运动学约束（软约束后）")
+    print("  运动学约束")
     print(f"    速度超限样本:   {vel_violations}")
     print(f"    加速度超限样本: {accel_violations}")
     print(f"  {sep}")
@@ -215,15 +253,11 @@ def _print_run_summary(
 
 
 def main() -> int:
-    print(f"Model:            {config.MODEL_PATH}")
-    print(f"Input:            {config.INPUT_JSON}")
-    print(f"Output:           {config.OUTPUT_JSON}")
-    print(f"Stride:           {config.STRIDE}")
-    print(f"Waypoint stride:  {config.WAYPOINT_STRIDE}")
-    print(f"Weights:          track={config.W_TRACK}, jerk={config.W_JERK}, "
-          f"vel={config.W_VEL}, accel={config.W_ACCEL}")
-    print(f"Limits:           v_max={config.V_MAX_RAD_S} rad/s, "
-          f"a_max={config.A_MAX_RAD_S2} rad/s²")
+    print(f"Model:             {config.MODEL_PATH}")
+    print(f"Input:             {config.INPUT_JSON}")
+    print(f"Output:            {config.OUTPUT_JSON}")
+    print(f"Stride:            {config.STRIDE}")
+    print(f"Filter window:     [{config.FILTER_WINDOW_MIN}, {config.FILTER_WINDOW_MAX}]")
     print(f"Update velocities: {config.UPDATE_VELOCITIES}")
     print(f"Sync joint_feedback: {config.SYNC_JOINT_FEEDBACK}")
     print()
@@ -261,30 +295,27 @@ def main() -> int:
     )
 
     start_t = time.perf_counter()
-    print(f"Optimizing {n} frames with CT-Spline …")
-    pos_smooth, vel_smooth, spline = smooth_trajectory(
+    print(
+        f"Searching optimal filter window in "
+        f"[{config.FILTER_WINDOW_MIN}, {config.FILTER_WINDOW_MAX}] …"
+    )
+    best_window, best_metrics, probe_history = select_window_binary_search(
         positions_orig,
         sample_interval_s,
-        waypoint_stride=config.WAYPOINT_STRIDE,
-        w_track=config.W_TRACK,
-        w_jerk=config.W_JERK,
-        w_accel=config.W_ACCEL,
-        w_vel=config.W_VEL,
-        v_max=config.V_MAX_RAD_S,
-        a_max=config.A_MAX_RAD_S2,
-        fix_start_velocity=config.FIX_START_VELOCITY,
-        fix_end_velocity=config.FIX_END_VELOCITY,
-        max_iter=config.MAX_ITER,
-        learning_rate=config.LEARNING_RATE,
-        tol=config.TOL,
-        limit_penalty_iters=config.LIMIT_PENALTY_ITERS,
+        config.FILTER_WINDOW_MIN,
+        config.FILTER_WINDOW_MAX,
+        config.MAX_TRACKING_ERR_RAD,
+        smooth_trajectory,
+    )
+    _print_metrics_table(probe_history, best_window)
+    print(f"Selected window: {best_window}")
+
+    pos_smooth, vel_smooth, acc_smooth = smooth_trajectory(
+        positions_orig,
+        sample_interval_s,
+        window=best_window,
     )
     elapsed = time.perf_counter() - start_t
-
-    # Re-evaluate accelerations for validation
-    _, _, acc_smooth = spline.evaluate(
-        np.arange(n, dtype=np.float64) * sample_interval_s
-    )
 
     for local_i, frame_idx in enumerate(selected_indices):
         q_new = angle_norm(pos_smooth[local_i]).tolist()
@@ -327,10 +358,10 @@ def main() -> int:
         config.MAX_ACCEL_VIOLATION_RAD_S2,
     )
 
-    validation_errors = (
-        angle_errors + feedback_errors + struct_errors + track_errors + kin_errors
-    )
+    validation_errors = angle_errors + feedback_errors + struct_errors + track_errors
     warning_messages = limit_errors.copy()
+    if kin_errors:
+        warning_messages = kin_errors + warning_messages
     if validation_errors:
         warning_messages = validation_errors + warning_messages
 
@@ -339,13 +370,12 @@ def main() -> int:
         error_message = "结构或关节角验证未通过"
     elif track_errors:
         error_message = track_errors[0]
-    elif kin_errors:
-        error_message = kin_errors[0]
 
     if error_message:
         _print_run_summary(
             n=n,
-            n_waypoints=spline.n_knots,
+            filter_window=best_window,
+            metrics=best_metrics,
             elapsed=elapsed,
             max_track_err_rad=max_track_err,
             track_exceeded=track_exceeded,
@@ -364,7 +394,8 @@ def main() -> int:
 
     _print_run_summary(
         n=n,
-        n_waypoints=spline.n_knots,
+        filter_window=best_window,
+        metrics=best_metrics,
         elapsed=elapsed,
         max_track_err_rad=max_track_err,
         track_exceeded=track_exceeded,

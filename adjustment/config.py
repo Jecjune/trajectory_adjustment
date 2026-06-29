@@ -1,6 +1,7 @@
 MODEL_PATH = "xpkg_urdf_archer_y6.urdf"
-INPUT_JSON = "rawdata/cam1.json"
-OUTPUT_JSON = "adjdata/adj_cam.json"
+JSON_NAME = "zero_gravity_1_8439_20260626_130459c45new.json"
+INPUT_JSON = f"trajectory/{JSON_NAME}"
+OUTPUT_JSON = f"trajectory_adj/{JSON_NAME}"
 ISSUES_OUTPUT = "output.csv"
 STRIDE = 1
 

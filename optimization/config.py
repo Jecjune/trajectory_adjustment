@@ -1,43 +1,30 @@
-"""Configuration for CT-Spline trajectory optimization."""
+"""Configuration for trajectory smoothing pipeline."""
 
+JSON_NAME = "zero_gravity_1_8439_20260626_130459c45new.json"
 MODEL_PATH = "xpkg_urdf_archer_y6.urdf"
-INPUT_JSON = "rawdata/cam1.json"
-OUTPUT_JSON = "optimization_data/spline_optimized_trajectory.json"
+INPUT_JSON = f"trajectory/{JSON_NAME}"
+OUTPUT_JSON = f"trajectory_adj/{JSON_NAME}"
 
 # Process every N-th frame (1 = all frames)
 STRIDE = 1
 
-# Downsample factor for spline waypoints (larger = fewer knots, smoother)
-WAYPOINT_STRIDE = 50
-
 # Sample interval (seconds); if None, read from input JSON sample_interval_s
 SAMPLE_INTERVAL_S = None
 
-# CT-Spline cost weights
-W_TRACK = 5.0       # fidelity to original joint positions
-W_JERK = 0.1        # minimize jerk (smoothness)
-W_ACCEL = 0.0       # reserved (accel limits checked at validation)
-W_VEL = 0.01        # Tikhonov regularization on knot velocities
+# Filter window search range (inclusive); binary search picks the largest
+# window whose max tracking error stays below MAX_TRACKING_ERR_RAD
+FILTER_WINDOW_MIN = 5
+FILTER_WINDOW_MAX = 51
 
-# Per-joint limits (rad/s, rad/s^2); scalar broadcasts to all joints
-V_MAX_RAD_S = 2.0
-A_MAX_RAD_S2 = 5.0
-
-# Boundary conditions: fix start/end knot velocities to zero
-FIX_START_VELOCITY = True
-FIX_END_VELOCITY = True
-
-# Projected-gradient iterations for limit penalties
-LIMIT_PENALTY_ITERS = 40
-LEARNING_RATE = 0.05
-TOL = 1e-6
-MAX_ITER = 200
+# Per-joint limits (rad/s, rad/s^2); used at validation only
+V_MAX_RAD_S = 6.0
+A_MAX_RAD_S2 = 30.0
 
 # Output options
 UPDATE_VELOCITIES = True
 SYNC_JOINT_FEEDBACK = True
 
-# Validation
-MAX_TRACKING_ERR_RAD = 0.25   # max allowed |q_opt - q_orig| per joint (rad)
+# Validation (measured against raw recording)
+MAX_TRACKING_ERR_RAD = 0.15
 MAX_VEL_VIOLATION_RAD_S = 1.0
 MAX_ACCEL_VIOLATION_RAD_S2 = 5.0

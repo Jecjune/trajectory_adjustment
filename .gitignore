@@ -6,3 +6,6 @@ adjusted_trajectory.json
 output.csv
 adjdata/
 optimization_data/
+analysis/compare_strides.py
+analysis/verify_jerk_theory.py
+analysis/analysis_output.npz
